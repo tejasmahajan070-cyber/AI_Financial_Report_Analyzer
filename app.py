@@ -1,21 +1,23 @@
 
-import io
 import os
 import re
-
 import pandas as pd
 import streamlit as st
 import plotly.express as px
 import pdfplumber
 
 from src.preprocessing import clean_financial_data
-from src.analysis import calculate_financial_kpis, analyze_stock_data
+from src.analysis import (
+    calculate_financial_kpis,
+    analyze_stock_data
+)
 from src.insight_generator import generate_financial_insights
 from src.sentiment_analysis import (
     load_sentiment_data,
     train_sentiment_model,
     predict_sentiment
 )
+from src.genai_summary import generate_financial_summary
 
 
 # =========================================================
@@ -35,9 +37,10 @@ st.set_page_config(
 
 st.markdown("""
 <style>
+
 .stApp {
     background-color: #0e1117;
-    color: #ffffff;
+    color: white;
 }
 
 [data-testid="stSidebar"] {
@@ -75,15 +78,12 @@ h1, h2, h3 {
     color: white;
 }
 
-div[data-testid="stAlert"] {
-    border-radius: 10px;
-}
 </style>
 """, unsafe_allow_html=True)
 
 
 # =========================================================
-# PATHS
+# PROJECT PATHS
 # =========================================================
 
 FINANCIAL_DATA_PATH = "data/2018_Financial_Data.csv"
@@ -93,6 +93,74 @@ SENTIMENT_DATA_PATH = (
 )
 
 STOCK_DATA_PATH = "data/stocks"
+
+
+# =========================================================
+# SESSION STATE
+# =========================================================
+
+if "pdf_text" not in st.session_state:
+    st.session_state["pdf_text"] = ""
+
+if "pdf_filename" not in st.session_state:
+    st.session_state["pdf_filename"] = ""
+
+if "ai_summary" not in st.session_state:
+    st.session_state["ai_summary"] = ""
+
+
+# =========================================================
+# HELPER FUNCTIONS
+# =========================================================
+
+def get_kpi(kpis, *possible_names, default=0):
+
+    for name in possible_names:
+
+        if name in kpis:
+
+            value = pd.to_numeric(
+                kpis[name],
+                errors="coerce"
+            )
+
+            if pd.notna(value):
+                return float(value)
+
+    return default
+
+
+def show_insight(value):
+
+    if isinstance(value, (list, tuple)):
+
+        for item in value:
+            st.write("🔹", item)
+
+    elif value:
+
+        st.write(value)
+
+    else:
+
+        st.info("No information available.")
+
+
+def get_stock_value(results, *possible_names, default=0):
+
+    for name in possible_names:
+
+        if name in results:
+
+            value = pd.to_numeric(
+                results[name],
+                errors="coerce"
+            )
+
+            if pd.notna(value):
+                return float(value)
+
+    return default
 
 
 # =========================================================
@@ -114,13 +182,15 @@ def load_financial_data(file_path):
 # =========================================================
 
 @st.cache_resource
-def load_sentiment_model():
+def load_trained_sentiment_model():
 
     sentiment_df = load_sentiment_data(
         SENTIMENT_DATA_PATH
     )
 
-    model = train_sentiment_model(sentiment_df)
+    model = train_sentiment_model(
+        sentiment_df
+    )
 
     return model
 
@@ -133,24 +203,34 @@ def extract_pdf_text(pdf_file):
 
     extracted_text = ""
 
+    pdf_file.seek(0)
+
     with pdfplumber.open(pdf_file) as pdf:
 
         total_pages = len(pdf.pages)
 
-        progress_bar = st.progress(0)
+        progress = st.progress(0)
 
-        for page_number, page in enumerate(pdf.pages):
+        for page_number, page in enumerate(
+            pdf.pages,
+            start=1
+        ):
 
             page_text = page.extract_text()
 
             if page_text:
-                extracted_text += page_text + "\n"
 
-            progress_bar.progress(
-                (page_number + 1) / total_pages
+                extracted_text += (
+                    f"\n--- Page {page_number} ---\n"
+                    + page_text
+                    + "\n"
+                )
+
+            progress.progress(
+                page_number / total_pages
             )
 
-        progress_bar.empty()
+        progress.empty()
 
     return extracted_text
 
@@ -169,6 +249,7 @@ def extract_financial_figures(pdf_text):
     }
 
     keywords = {
+
         "Revenue": [
             "total revenue",
             "revenue",
@@ -214,8 +295,6 @@ def extract_financial_figures(pdf_text):
 
         for metric, terms in keywords.items():
 
-            matched = False
-
             for term in terms:
 
                 if term in lower_line:
@@ -232,73 +311,13 @@ def extract_financial_figures(pdf_text):
                             "numbers": numbers
                         })
 
-                    matched = True
                     break
-
-            if matched:
-                continue
 
     return results
 
 
 # =========================================================
-# GENERATE PDF SUMMARY
-# =========================================================
-
-def generate_pdf_summary(pdf_text):
-
-    sentences = re.split(
-        r"(?<=[.!?])\s+",
-        pdf_text
-    )
-
-    important_keywords = [
-        "revenue",
-        "profit",
-        "loss",
-        "growth",
-        "assets",
-        "liabilities",
-        "cash flow",
-        "debt",
-        "risk",
-        "investment",
-        "performance"
-    ]
-
-    important_sentences = []
-
-    for sentence in sentences:
-
-        sentence_lower = sentence.lower()
-
-        if any(
-            keyword in sentence_lower
-            for keyword in important_keywords
-        ):
-
-            if len(sentence.strip()) > 30:
-
-                important_sentences.append(
-                    sentence.strip()
-                )
-
-    summary = "\n".join(
-        important_sentences[:10]
-    )
-
-    if not summary:
-
-        summary = (
-            "No relevant financial summary sentences "
-            "could be identified in the extracted PDF text."
-        )
-
-    return summary
-
-
-# =========================================================
-# SIDEBAR NAVIGATION
+# LOAD COMPANY DATA
 # =========================================================
 
 st.sidebar.title("📊 Financial Analyzer")
@@ -322,28 +341,51 @@ page = st.sidebar.radio(
 
 st.sidebar.markdown("---")
 
-st.sidebar.info(
-    "Analyze company financial performance, "
-    "stock trends, sentiment, risks, and opportunities."
+uploaded_csv = st.sidebar.file_uploader(
+    "Upload Financial CSV Dataset",
+    type=["csv"],
+    key="financial_csv_upload"
 )
 
+if uploaded_csv is not None:
 
-# =========================================================
-# LOAD DATA
-# =========================================================
+    try:
 
-if not os.path.exists(FINANCIAL_DATA_PATH):
+        financial_df = pd.read_csv(
+            uploaded_csv
+        )
+
+        financial_df = clean_financial_data(
+            financial_df
+        )
+
+    except Exception as e:
+
+        st.error(
+            f"Could not load uploaded CSV: {e}"
+        )
+
+        st.stop()
+
+elif os.path.exists(FINANCIAL_DATA_PATH):
+
+    financial_df = load_financial_data(
+        FINANCIAL_DATA_PATH
+    )
+
+else:
 
     st.error(
-        f"Financial dataset not found: {FINANCIAL_DATA_PATH}"
+        "Financial dataset not found. "
+        "Upload a financial CSV using the sidebar."
+    )
+
+    st.info(
+        "For the default dataset, place "
+        "2018_Financial_Data.csv inside the data folder."
     )
 
     st.stop()
-
-
-financial_df = load_financial_data(
-    FINANCIAL_DATA_PATH
-)
 
 
 # =========================================================
@@ -352,26 +394,26 @@ financial_df = load_financial_data(
 
 if "Unnamed: 0" in financial_df.columns:
 
-    company_list = financial_df["Unnamed: 0"].dropna()
+    company_list = (
+        financial_df["Unnamed: 0"]
+        .dropna()
+        .astype(str)
+        .unique()
+        .tolist()
+    )
 
-    company_list = company_list.astype(str).unique().tolist()
+    company_list = sorted(company_list)
 
-else:
+    if not company_list:
 
-    company_list = financial_df.index.astype(str).tolist()
+        st.error("No company symbols found.")
 
+        st.stop()
 
-selected_company = st.sidebar.selectbox(
-    "Select Company",
-    company_list
-)
-
-
-# =========================================================
-# SELECT COMPANY DATA
-# =========================================================
-
-if "Unnamed: 0" in financial_df.columns:
+    selected_company = st.sidebar.selectbox(
+        "Select Company",
+        company_list
+    )
 
     company_data = financial_df[
         financial_df["Unnamed: 0"].astype(str)
@@ -380,29 +422,103 @@ if "Unnamed: 0" in financial_df.columns:
 
 else:
 
-    company_data = financial_df.loc[
-        [selected_company]
-    ]
+    selected_company = "Uploaded Dataset"
+
+    company_data = financial_df
 
 
 # =========================================================
-# CALCULATE FINANCIAL KPIS
+# FINANCIAL KPI CALCULATION
 # =========================================================
 
-kpis = calculate_financial_kpis(
-    company_data
+try:
+
+    kpis = calculate_financial_kpis(
+        company_data
+    )
+
+    insights = generate_financial_insights(
+        kpis
+    )
+
+except Exception as e:
+
+    st.error(
+        f"Financial analysis failed: {e}"
+    )
+
+    st.stop()
+
+
+# =========================================================
+# COMMON KPI VALUES
+# =========================================================
+
+revenue = get_kpi(
+    kpis,
+    "Revenue",
+    "Total Revenue"
+)
+
+net_income = get_kpi(
+    kpis,
+    "Net Income",
+    "Total Net Income"
+)
+
+ebitda = get_kpi(
+    kpis,
+    "EBITDA",
+    "Total EBITDA"
+)
+
+profit_margin = get_kpi(
+    kpis,
+    "Profit Margin",
+    "Average Profit Margin"
+)
+
+revenue_growth = get_kpi(
+    kpis,
+    "Revenue Growth",
+    "Average Revenue Growth"
+)
+
+roe = get_kpi(
+    kpis,
+    "returnOnEquity",
+    "Average ROE"
+)
+
+roa = get_kpi(
+    kpis,
+    "returnOnAssets",
+    "Average ROA"
+)
+
+current_ratio = get_kpi(
+    kpis,
+    "currentRatio",
+    "Average Current Ratio"
+)
+
+debt_equity = get_kpi(
+    kpis,
+    "debtEquityRatio",
+    "Average Debt to Equity Ratio"
 )
 
 
 # =========================================================
-# HEADER
+# APPLICATION HEADER
 # =========================================================
 
 st.title("AI Financial Report Analyzer")
 
 st.markdown(
     "Financial performance, stock analysis, "
-    "AI insights and risk evaluation."
+    "Gemini AI insights, machine learning "
+    "and risk evaluation."
 )
 
 st.markdown("---")
@@ -416,15 +532,11 @@ if page == "Dashboard":
 
     st.header("Financial Dashboard")
 
+    st.write(
+        f"Selected Company: **{selected_company}**"
+    )
+
     col1, col2, col3, col4 = st.columns(4)
-
-    revenue = kpis.get("Revenue", 0)
-
-    net_income = kpis.get("Net Income", 0)
-
-    profit_margin = kpis.get("Profit Margin", 0)
-
-    revenue_growth = kpis.get("Revenue Growth", 0)
 
     col1.metric(
         "Revenue",
@@ -451,6 +563,7 @@ if page == "Dashboard":
     st.subheader("Financial Performance")
 
     chart_data = pd.DataFrame({
+
         "Metric": [
             "Revenue",
             "Net Income",
@@ -458,10 +571,11 @@ if page == "Dashboard":
         ],
 
         "Value": [
-            kpis.get("Revenue", 0),
-            kpis.get("Net Income", 0),
-            kpis.get("EBITDA", 0)
+            revenue,
+            net_income,
+            ebitda
         ]
+
     })
 
     fig = px.bar(
@@ -483,95 +597,133 @@ if page == "Dashboard":
         use_container_width=True
     )
 
+    st.markdown("---")
+
+    st.subheader("Financial Ratios")
+
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric(
+        "Return on Equity",
+        f"{roe:.2f}%"
+    )
+
+    col2.metric(
+        "Return on Assets",
+        f"{roa:.2f}%"
+    )
+
+    col3.metric(
+        "Current Ratio",
+        f"{current_ratio:.2f}"
+    )
+
+    st.markdown("---")
+
     st.subheader("Executive Summary")
 
-    insights = generate_financial_insights(
-        kpis
+    show_insight(
+        insights.get("Executive Summary")
     )
 
-    st.write(
-        insights.get(
-            "Executive Summary",
-            "Executive summary is unavailable."
-        )
-    )
+    st.subheader("Financial Insights")
 
-    st.subheader("Key Financial Insights")
-
-    st.write(
-        insights.get(
-            "Financial Insights",
-            "No insights available."
-        )
+    show_insight(
+        insights.get("Financial Insights")
     )
 
 
 # =========================================================
-# UPLOAD REPORT
+# UPLOAD FINANCIAL REPORT
 # =========================================================
 
 elif page == "Upload Report":
 
     st.header("Upload Financial Report")
 
-    uploaded_file = st.file_uploader(
-        "Upload a PDF Financial Report",
-        type=["pdf"]
+    st.write(
+        "Upload a company annual report or quarterly "
+        "financial statement in PDF format."
     )
 
-    if uploaded_file is not None:
+    uploaded_pdf = st.file_uploader(
+        "Choose Financial PDF Report",
+        type=["pdf"],
+        key="financial_pdf_upload"
+    )
+
+    if uploaded_pdf is not None:
 
         st.success(
-            f"Uploaded: {uploaded_file.name}"
+            f"Uploaded: {uploaded_pdf.name}"
         )
 
-        if st.button("Extract PDF Text"):
+        if st.button(
+            "Extract PDF Text",
+            key="extract_pdf_text_button"
+        ):
 
-            with st.spinner(
-                "Extracting PDF text..."
-            ):
+            try:
 
-                extracted_text = extract_pdf_text(
-                    uploaded_file
+                with st.spinner(
+                    "Extracting financial report text..."
+                ):
+
+                    extracted_text = extract_pdf_text(
+                        uploaded_pdf
+                    )
+
+                if extracted_text.strip():
+
+                    st.session_state["pdf_text"] = (
+                        extracted_text
+                    )
+
+                    st.session_state["pdf_filename"] = (
+                        uploaded_pdf.name
+                    )
+
+                    st.session_state["ai_summary"] = ""
+
+                    st.success(
+                        "PDF text extracted successfully!"
+                    )
+
+                else:
+
+                    st.warning(
+                        "No readable text found. "
+                        "This PDF may contain scanned images."
+                    )
+
+            except Exception as e:
+
+                st.error(
+                    f"PDF extraction failed: {e}"
                 )
 
-                st.session_state["pdf_text"] = (
-                    extracted_text
-                )
+    if st.session_state["pdf_text"]:
 
-                st.session_state["pdf_filename"] = (
-                    uploaded_file.name
-                )
+        st.markdown("---")
 
-            if extracted_text:
+        st.subheader("Extracted Financial Report Text")
 
-                st.success(
-                    "PDF text extraction completed."
-                )
+        st.caption(
+            st.session_state["pdf_filename"]
+        )
 
-                st.subheader("Extracted PDF Text")
+        st.text_area(
+            "PDF Content",
+            st.session_state["pdf_text"],
+            height=350
+        )
 
-                st.text_area(
-                    "Extracted Content",
-                    extracted_text,
-                    height=350
-                )
-
-            else:
-
-                st.warning(
-                    "No text was extracted. "
-                    "This PDF may be scanned or image-based."
-                )
-
-        if "pdf_text" in st.session_state:
-
-            st.download_button(
-                "Download Extracted Text",
-                data=st.session_state["pdf_text"],
-                file_name="extracted_financial_report.txt",
-                mime="text/plain"
-            )
+        st.download_button(
+            label="Download Extracted PDF Text",
+            data=st.session_state["pdf_text"],
+            file_name="extracted_financial_report.txt",
+            mime="text/plain"
+        )
 
 
 # =========================================================
@@ -582,21 +734,25 @@ elif page == "Financial Metrics":
 
     st.header("Financial Metrics")
 
+    st.write(
+        f"Company: **{selected_company}**"
+    )
+
     col1, col2, col3 = st.columns(3)
 
     col1.metric(
         "Revenue",
-        f"${kpis.get('Revenue', 0):,.2f}"
+        f"${revenue:,.2f}"
     )
 
     col2.metric(
         "Net Income",
-        f"${kpis.get('Net Income', 0):,.2f}"
+        f"${net_income:,.2f}"
     )
 
     col3.metric(
         "EBITDA",
-        f"${kpis.get('EBITDA', 0):,.2f}"
+        f"${ebitda:,.2f}"
     )
 
     st.markdown("---")
@@ -605,17 +761,17 @@ elif page == "Financial Metrics":
 
     col1.metric(
         "Profit Margin",
-        f"{kpis.get('Profit Margin', 0):.2f}%"
+        f"{profit_margin:.2f}%"
     )
 
     col2.metric(
         "Return on Equity",
-        f"{kpis.get('returnOnEquity', 0):.2f}%"
+        f"{roe:.2f}%"
     )
 
     col3.metric(
         "Return on Assets",
-        f"{kpis.get('returnOnAssets', 0):.2f}%"
+        f"{roa:.2f}%"
     )
 
     st.markdown("---")
@@ -624,15 +780,32 @@ elif page == "Financial Metrics":
 
     col1.metric(
         "Current Ratio",
-        f"{kpis.get('currentRatio', 0):.2f}"
+        f"{current_ratio:.2f}"
     )
 
     col2.metric(
         "Debt to Equity",
-        f"{kpis.get('debtEquityRatio', 0):.2f}"
+        f"{debt_equity:.2f}"
     )
 
-    st.subheader("Financial Data")
+    st.markdown("---")
+
+    st.subheader("Complete Financial KPI Table")
+
+    metric_df = pd.DataFrame(
+        list(kpis.items()),
+        columns=[
+            "Financial Metric",
+            "Value"
+        ]
+    )
+
+    st.dataframe(
+        metric_df,
+        use_container_width=True
+    )
+
+    st.subheader("Company Financial Data")
 
     st.dataframe(
         company_data,
@@ -648,46 +821,133 @@ elif page == "AI Insights":
 
     st.header("AI Financial Insights")
 
-    insights = generate_financial_insights(
-        kpis
-    )
-
-    st.subheader("Executive Summary")
+    st.subheader("Rule-Based Financial Insights")
 
     st.write(
-        insights.get(
-            "Executive Summary",
-            "No executive summary available."
-        )
+        "These insights are generated using financial "
+        "ratios and predefined financial analysis rules."
     )
 
-    st.subheader("Financial Insights")
+    st.markdown("### Executive Summary")
 
-    st.write(
-        insights.get(
-            "Financial Insights",
-            "No financial insights available."
-        )
+    show_insight(
+        insights.get("Executive Summary")
+    )
+
+    st.markdown("### Financial Insights")
+
+    show_insight(
+        insights.get("Financial Insights")
     )
 
     st.markdown("---")
 
-    st.subheader("Uploaded PDF Report Analysis")
+    # -----------------------------------------------------
+    # GEMINI AI REPORT SUMMARIZATION
+    # -----------------------------------------------------
 
-    if "pdf_text" in st.session_state:
+    st.subheader(
+        "Gemini AI Financial Report Summarization"
+    )
 
-        pdf_text = st.session_state["pdf_text"]
+    st.write(
+        "Generate an investor-friendly financial analysis "
+        "using Google's Gemini generative AI model."
+    )
 
-        st.success(
-            "PDF report text is available for analysis."
+    if st.session_state["pdf_text"]:
+
+        if st.button(
+            "Generate AI Financial Summary",
+            key="generate_gemini_summary"
+        ):
+
+            try:
+
+                api_key = st.secrets.get(
+                    "GEMINI_API_KEY",
+                    ""
+                )
+
+            except Exception:
+
+                api_key = ""
+
+            if not api_key:
+
+                st.error(
+                    "Gemini API key not found. "
+                    "Check .streamlit/secrets.toml."
+                )
+
+            else:
+
+                try:
+
+                    with st.spinner(
+                        "Gemini AI is analyzing your financial report..."
+                    ):
+
+                        ai_summary = generate_financial_summary(
+                            st.session_state["pdf_text"],
+                            api_key
+                        )
+
+                    st.session_state["ai_summary"] = (
+                        ai_summary
+                    )
+
+                    st.success(
+                        "AI Financial Summary Generated Successfully!"
+                    )
+
+                except Exception as e:
+
+                    st.error(
+                        f"Gemini AI analysis failed: {e}"
+                    )
+
+        if st.session_state["ai_summary"]:
+
+            st.markdown("---")
+
+            st.subheader("Gemini AI Analysis Results")
+
+            st.markdown(
+                st.session_state["ai_summary"]
+            )
+
+            st.download_button(
+                label="Download AI Financial Summary",
+                data=st.session_state["ai_summary"],
+                file_name="gemini_financial_summary.md",
+                mime="text/markdown"
+            )
+
+    else:
+
+        st.info(
+            "Upload a financial PDF from the Upload Report "
+            "page and extract its text first."
         )
 
-        st.subheader("Financial Figure Extraction Results")
+    st.markdown("---")
 
-        if st.button("Extract Financial Figures"):
+    # -----------------------------------------------------
+    # FINANCIAL FIGURE EXTRACTION
+    # -----------------------------------------------------
+
+    st.subheader("Financial Figure Extraction")
+
+    if st.session_state["pdf_text"]:
+
+        if st.button(
+            "Extract Financial Figures",
+            key="financial_figure_extraction"
+        ):
 
             figures = extract_financial_figures(
-                pdf_text
+                st.session_state["pdf_text"]
             )
 
             for metric, values in figures.items():
@@ -701,11 +961,13 @@ elif page == "AI Insights":
                     for item in values:
 
                         st.write(
-                            f"**Extracted line:** {item['line']}"
+                            "**Original Text:** "
+                            + item["line"]
                         )
 
                         st.write(
-                            f"**Numbers found:** {', '.join(item['numbers'])}"
+                            "**Numbers Found:** "
+                            + ", ".join(item["numbers"])
                         )
 
                 else:
@@ -715,84 +977,89 @@ elif page == "AI Insights":
                     )
 
             st.info(
-                "Extracted numbers are shown in their original text context. "
-                "They may include multiple years, units, table figures, "
-                "or unrelated numbers. Verify against the original report."
-            )
-
-        st.markdown("---")
-
-        st.subheader("PDF Report Summary")
-
-        if st.button("Generate PDF Report Summary"):
-
-            summary = generate_pdf_summary(
-                pdf_text
-            )
-
-            st.write(summary)
-
-            st.info(
-                "This summary uses keyword-based sentence extraction, "
-                "not a generative AI model."
+                "Extracted figures are keyword-based and may contain "
+                "multiple years, units or unrelated numbers. "
+                "Verify values against the original financial report."
             )
 
     else:
 
         st.info(
-            "Upload a PDF report from the Upload Report page "
-            "and extract its text first."
+            "Upload and extract a PDF report first."
         )
 
     st.markdown("---")
 
-    st.subheader("Financial News Sentiment Analysis")
+    # -----------------------------------------------------
+    # FINANCIAL NEWS SENTIMENT ANALYSIS
+    # -----------------------------------------------------
+
+    st.subheader(
+        "Financial News Sentiment Analysis"
+    )
 
     st.write(
-        "Enter a financial news sentence to predict its sentiment "
-        "using the trained Machine Learning model."
+        "Enter a financial news sentence to predict "
+        "its sentiment using a trained Machine Learning model."
     )
 
     news_text = st.text_area(
         "Enter Financial News",
         placeholder=(
-            "Example: The company reported strong revenue growth."
-        )
+            "Example: The company reported strong "
+            "revenue growth and higher profits."
+        ),
+        key="financial_news_input"
     )
 
-    if st.button("Analyze Sentiment"):
+    if st.button(
+        "Analyze News Sentiment",
+        key="analyze_sentiment_button"
+    ):
 
         if news_text.strip():
 
-            with st.spinner(
-                "Loading sentiment model..."
-            ):
+            try:
 
-                sentiment_model = load_sentiment_model()
+                with st.spinner(
+                    "Loading sentiment model and analyzing news..."
+                ):
 
-            prediction = predict_sentiment(
-                sentiment_model,
-                news_text
-            )
+                    sentiment_model = (
+                        load_trained_sentiment_model()
+                    )
 
-            st.subheader("Sentiment Prediction")
+                    prediction = predict_sentiment(
+                        sentiment_model,
+                        news_text
+                    )
 
-            if str(prediction).lower() == "positive":
+                prediction = str(prediction).lower()
 
-                st.success(
-                    f"Positive Sentiment: {prediction}"
-                )
+                st.subheader("Sentiment Prediction")
 
-            elif str(prediction).lower() == "negative":
+                if prediction == "positive":
+
+                    st.success(
+                        "Positive Sentiment"
+                    )
+
+                elif prediction == "negative":
+
+                    st.error(
+                        "Negative Sentiment"
+                    )
+
+                else:
+
+                    st.info(
+                        "Neutral Sentiment"
+                    )
+
+            except Exception as e:
 
                 st.error(
-                    f"Negative Sentiment: {prediction}"
-                )
-
-            else:
-
-                st.info(
-                    f"Neutral Sentiment: {prediction}"
+                    f"Sentiment analysis failed: {e}"
                 )
 
         else:
@@ -803,7 +1070,7 @@ elif page == "AI Insights":
 
 
 # =========================================================
-# RISK AND OPPORTUNITIES
+# RISK & OPPORTUNITIES
 # =========================================================
 
 elif page == "Risk & Opportunities":
@@ -811,27 +1078,12 @@ elif page == "Risk & Opportunities":
     st.header("Risk & Opportunities Analysis")
 
     st.write(
-        f"Company: {selected_company}"
+        f"Company: **{selected_company}**"
     )
 
     st.subheader("Financial Risk Indicators")
 
     col1, col2, col3 = st.columns(3)
-
-    profit_margin = kpis.get(
-        "Profit Margin",
-        0
-    )
-
-    current_ratio = kpis.get(
-        "currentRatio",
-        0
-    )
-
-    debt_equity = kpis.get(
-        "debtEquityRatio",
-        0
-    )
 
     col1.metric(
         "Profit Margin",
@@ -848,12 +1100,14 @@ elif page == "Risk & Opportunities":
         f"{debt_equity:.2f}"
     )
 
+    st.markdown("---")
+
     st.subheader("Risk Assessment")
 
     if profit_margin < 0:
 
         st.error(
-            "Profitability Risk: The company is reporting "
+            "Profitability Risk: Company is reporting "
             "negative profit margins."
         )
 
@@ -901,14 +1155,15 @@ elif page == "Risk & Opportunities":
     else:
 
         st.success(
-            "Debt Risk: Debt-to-equity ratio is within a moderate range."
+            "Debt Risk: Debt-to-equity ratio is "
+            "within a moderate range."
         )
 
     st.markdown("---")
 
-    st.subheader("Opportunities")
+    st.subheader("Business Opportunities")
 
-    if kpis.get("Revenue Growth", 0) > 0:
+    if revenue_growth > 0:
 
         st.success(
             "Revenue Opportunity: Positive revenue growth "
@@ -918,8 +1173,8 @@ elif page == "Risk & Opportunities":
     else:
 
         st.warning(
-            "Revenue Opportunity: Revenue growth is weak or negative. "
-            "Explore strategies to improve sales."
+            "Revenue Opportunity: Revenue growth is weak "
+            "or negative. Explore strategies to improve sales."
         )
 
     if profit_margin > 10:
@@ -943,9 +1198,24 @@ elif page == "Risk & Opportunities":
             "and revenue improvement may help."
         )
 
+    if debt_equity < 1:
+
+        st.success(
+            "Capital Structure Opportunity: Debt-to-equity "
+            "ratio is relatively low."
+        )
+
+    st.markdown("---")
+
+    st.info(
+        "Risk assessments are indicative screening signals "
+        "based on available financial indicators. "
+        "They are not investment advice."
+    )
+
 
 # =========================================================
-# STOCK ANALYSIS
+# STOCK MARKET ANALYSIS
 # =========================================================
 
 elif page == "Stock Analysis":
@@ -959,116 +1229,204 @@ elif page == "Stock Analysis":
 
     if os.path.exists(stock_file):
 
-        stock_results = analyze_stock_data(
-            stock_file
-        )
+        try:
 
-        stock_df = stock_results.get(
-            "historical_data"
-        )
-
-        if stock_df is not None and not stock_df.empty:
-
-            st.subheader("Stock Performance")
-
-            col1, col2, col3 = st.columns(3)
-
-            col1.metric(
-                "Latest Closing Price",
-                f"${stock_results.get('latest_close', 0):,.2f}"
+            stock_output = analyze_stock_data(
+                stock_file
             )
 
-            col2.metric(
-                "Total Price Change",
-                f"{stock_results.get('total_change', 0):.2f}%"
-            )
+            # Support both dictionary and tuple returns.
+            if isinstance(stock_output, tuple):
 
-            col3.metric(
-                "Annualized Volatility",
-                f"{stock_results.get('annualized_volatility', 0):.2f}%"
-            )
+                stock_df = stock_output[0]
+                stock_results = stock_output[1]
 
-            st.markdown("---")
+            else:
 
-            st.subheader("Stock Price Trend")
+                stock_results = stock_output
 
-            fig = px.line(
-                stock_df,
-                x="Date",
-                y="Adj Close",
-                title="Historical Stock Price"
-            )
+                stock_df = stock_results.get(
+                    "historical_data"
+                )
 
-            fig.update_layout(
-                template="plotly_dark",
-                paper_bgcolor="#0e1117",
-                plot_bgcolor="#0e1117"
-            )
+            if stock_df is None or stock_df.empty:
 
-            st.plotly_chart(
-                fig,
-                use_container_width=True
-            )
+                st.warning(
+                    "No historical stock data available."
+                )
 
-            st.subheader("Stock Moving Averages")
+            else:
 
-            moving_average_df = stock_df.copy()
+                stock_df = stock_df.copy()
 
-            fig_ma = px.line(
-                moving_average_df,
-                x="Date",
-                y=[
-                    "Adj Close",
+                stock_df["Date"] = pd.to_datetime(
+                    stock_df["Date"],
+                    errors="coerce"
+                )
+
+                stock_df = (
+                    stock_df
+                    .dropna(subset=["Date"])
+                    .sort_values("Date")
+                )
+
+                latest_close = get_stock_value(
+                    stock_results,
+                    "latest_close",
+                    "Latest Closing Price"
+                )
+
+                total_change = get_stock_value(
+                    stock_results,
+                    "total_change",
+                    "Total Price Change (%)"
+                )
+
+                annual_volatility = get_stock_value(
+                    stock_results,
+                    "annualized_volatility",
+                    "Annualized Volatility (%)"
+                )
+
+                daily_volatility = get_stock_value(
+                    stock_results,
+                    "daily_volatility",
+                    "Daily Volatility (%)"
+                )
+
+                st.subheader("Stock Performance")
+
+                col1, col2, col3 = st.columns(3)
+
+                col1.metric(
+                    "Latest Closing Price",
+                    f"${latest_close:,.2f}"
+                )
+
+                col2.metric(
+                    "Total Price Change",
+                    f"{total_change:.2f}%"
+                )
+
+                col3.metric(
+                    "Annualized Volatility",
+                    f"{annual_volatility:.2f}%"
+                )
+
+                st.markdown("---")
+
+                price_column = (
+                    "Adj Close"
+                    if "Adj Close" in stock_df.columns
+                    else "Close"
+                )
+
+                st.subheader("Stock Price Trend")
+
+                fig = px.line(
+                    stock_df,
+                    x="Date",
+                    y=price_column,
+                    title="Historical Stock Price"
+                )
+
+                fig.update_layout(
+                    template="plotly_dark",
+                    paper_bgcolor="#0e1117",
+                    plot_bgcolor="#0e1117"
+                )
+
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True
+                )
+
+                st.subheader("Stock Moving Averages")
+
+                moving_average_columns = [
+                    price_column
+                ]
+
+                possible_ma_columns = [
                     "MA50",
-                    "MA200"
-                ],
-                title="Stock Price and Moving Averages"
-            )
+                    "MA200",
+                    "50 Day Moving Average",
+                    "200 Day Moving Average"
+                ]
 
-            fig_ma.update_layout(
-                template="plotly_dark",
-                paper_bgcolor="#0e1117",
-                plot_bgcolor="#0e1117"
-            )
+                for column in possible_ma_columns:
 
-            st.plotly_chart(
-                fig_ma,
-                use_container_width=True
-            )
+                    if (
+                        column in stock_df.columns
+                        and column not in moving_average_columns
+                    ):
 
-            st.subheader("Stock Risk Analysis")
+                        moving_average_columns.append(
+                            column
+                        )
 
-            st.metric(
-                "Daily Volatility",
-                f"{stock_results.get('daily_volatility', 0):.2f}%"
-            )
+                if len(moving_average_columns) > 1:
 
-            st.info(
-                "Annualized volatility measures how much the stock price "
-                "fluctuates over time. Higher volatility generally means "
-                "higher price uncertainty."
-            )
+                    fig_ma = px.line(
+                        stock_df,
+                        x="Date",
+                        y=moving_average_columns,
+                        title="Stock Price and Moving Averages"
+                    )
 
-            st.dataframe(
-                stock_df.tail(20),
-                use_container_width=True
-            )
+                    fig_ma.update_layout(
+                        template="plotly_dark",
+                        paper_bgcolor="#0e1117",
+                        plot_bgcolor="#0e1117"
+                    )
 
-        else:
+                    st.plotly_chart(
+                        fig_ma,
+                        use_container_width=True
+                    )
 
-            st.warning(
-                "No historical stock data available for this company."
+                else:
+
+                    st.info(
+                        "Moving average columns are not available."
+                    )
+
+                st.subheader("Stock Risk Analysis")
+
+                st.metric(
+                    "Daily Volatility",
+                    f"{daily_volatility:.2f}%"
+                )
+
+                st.info(
+                    "Annualized volatility measures how much "
+                    "the stock price fluctuates over time. "
+                    "Higher volatility generally means "
+                    "higher price uncertainty."
+                )
+
+                st.subheader("Recent Stock Data")
+
+                st.dataframe(
+                    stock_df.tail(20),
+                    use_container_width=True
+                )
+
+        except Exception as e:
+
+            st.error(
+                f"Stock analysis failed: {e}"
             )
 
     else:
 
         st.warning(
-            f"Stock data file not found: {stock_file}"
+            f"Stock file not found: {stock_file}"
         )
 
         st.info(
-            "Check whether the selected company ticker exists "
-            "in the data/stocks folder."
+            "Check whether the ticker CSV exists "
+            "inside the data/stocks folder."
         )
 
 
@@ -1080,20 +1438,28 @@ elif page == "Reports":
 
     st.header("Financial Reports")
 
-    st.subheader("Company Financial Data")
+    st.subheader("Financial KPI Report")
+
+    report_data = pd.DataFrame(
+        list(kpis.items()),
+        columns=[
+            "Financial Metric",
+            "Value"
+        ]
+    )
 
     st.dataframe(
-        company_data,
+        report_data,
         use_container_width=True
     )
 
-    csv_data = company_data.to_csv(
+    csv_report = report_data.to_csv(
         index=False
     ).encode("utf-8")
 
     st.download_button(
-        label="Download Financial Data CSV",
-        data=csv_data,
+        label="Download Financial KPI Report",
+        data=csv_report,
         file_name=f"{selected_company}_financial_report.csv",
         mime="text/csv"
     )
@@ -1102,29 +1468,79 @@ elif page == "Reports":
 
     st.subheader("Financial Insights Report")
 
-    insights = generate_financial_insights(
-        kpis
+    st.markdown("### Executive Summary")
+
+    executive_summary = insights.get(
+        "Executive Summary",
+        "Not available"
     )
 
-    report_text = (
-        "AI FINANCIAL REPORT ANALYZER\n\n"
-        f"Company: {selected_company}\n\n"
-        "FINANCIAL KPIs\n"
-        f"Revenue: {kpis.get('Revenue', 0)}\n"
-        f"Net Income: {kpis.get('Net Income', 0)}\n"
-        f"Profit Margin: {kpis.get('Profit Margin', 0)}%\n"
-        f"Revenue Growth: {kpis.get('Revenue Growth', 0)}%\n"
-        f"Current Ratio: {kpis.get('currentRatio', 0)}\n"
-        f"Debt to Equity: {kpis.get('debtEquityRatio', 0)}\n\n"
-        "EXECUTIVE SUMMARY\n"
-        f"{insights.get('Executive Summary', '')}\n\n"
-        "FINANCIAL INSIGHTS\n"
-        f"{insights.get('Financial Insights', '')}\n\n"
-        "RISKS\n"
-        f"{insights.get('Risks', '')}\n\n"
-        "OPPORTUNITIES\n"
-        f"{insights.get('Opportunities', '')}\n"
+    show_insight(executive_summary)
+
+    st.markdown("### Financial Insights")
+
+    show_insight(
+        insights.get("Financial Insights")
     )
+
+    st.markdown("### Risks")
+
+    show_insight(
+        insights.get("Risks")
+    )
+
+    st.markdown("### Opportunities")
+
+    show_insight(
+        insights.get("Opportunities")
+    )
+
+    report_text = f"""
+AI FINANCIAL REPORT ANALYZER
+================================
+
+Company: {selected_company}
+
+FINANCIAL PERFORMANCE
+---------------------
+
+Revenue: {revenue}
+Net Income: {net_income}
+EBITDA: {ebitda}
+
+Profit Margin: {profit_margin}%
+Revenue Growth: {revenue_growth}%
+
+Return on Equity: {roe}
+Return on Assets: {roa}
+
+Current Ratio: {current_ratio}
+Debt to Equity: {debt_equity}
+
+
+EXECUTIVE SUMMARY
+-----------------
+
+{executive_summary}
+
+
+FINANCIAL INSIGHTS
+------------------
+
+{insights.get("Financial Insights", "")}
+
+
+RISKS
+-----
+
+{insights.get("Risks", "")}
+
+
+OPPORTUNITIES
+-------------
+
+{insights.get("Opportunities", "")}
+"""
 
     st.download_button(
         label="Download Financial Insights Report",
@@ -1132,6 +1548,19 @@ elif page == "Reports":
         file_name=f"{selected_company}_financial_insights.txt",
         mime="text/plain"
     )
+
+    if st.session_state["ai_summary"]:
+
+        st.markdown("---")
+
+        st.subheader("Gemini AI Financial Report")
+
+        st.download_button(
+            label="Download Gemini AI Summary",
+            data=st.session_state["ai_summary"],
+            file_name="gemini_financial_summary.md",
+            mime="text/markdown"
+        )
 
 
 # =========================================================
@@ -1142,5 +1571,6 @@ st.markdown("---")
 
 st.caption(
     "AI Financial Report Analyzer & Insight Generator | "
-    "Python • Streamlit • Pandas • Scikit-learn • Plotly"
+    "Python • Pandas • NumPy • Plotly • Streamlit • "
+    "Scikit-learn • Gemini AI"
 )
