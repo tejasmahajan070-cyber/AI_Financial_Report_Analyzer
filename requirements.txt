@@ -1,1 +1,8 @@
+streamlit
+pandas
+numpy
+plotly
+scikit-learn
+pdfplumber
+matplotlib
 google-genai
