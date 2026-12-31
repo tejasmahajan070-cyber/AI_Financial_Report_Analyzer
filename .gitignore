@@ -1,0 +1,28 @@
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Virtual environment
+venv/
+.venv/
+
+# Secrets
+.env
+.streamlit/secrets.toml
+
+# IDE settings
+.vscode/
+
+# Large stock dataset
+data/stocks/
+
+# Temporary files
+*.log
+.DS_Store
+
+# Financial CSV datasets - do not upload raw files
+data/*.csv
+
+# ETF dataset - not required for this project
+data/etfs/
